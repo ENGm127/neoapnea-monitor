@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/img/banner.png" alt="NeoApnea Monitor: open-source apnea detection for preterm infants. A simulated 25.1 s apnea: chest motion goes flat, the pulse wave continues, and heart rate and SpO2 fall below their alarm limits." width="100%">
+  <img src="docs/img/banner.png" alt="NeoApnea Monitor research prototype: synthetic chest-motion and pulse signals during a simulated pause in detected movement." width="100%">
 </p>
 
 <p align="center">
@@ -17,7 +17,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-5b8bd0" alt="MIT license"></a>
 </p>
 
-NeoApnea Monitor watches a preterm infant's breathing, heart rate and oxygen saturation, and raises an alarm when breathing stops. An accelerometer on the chest and a pulse oximeter on a finger feed an Arduino. The monitor runs in a browser tab: it plots both signals live, sounds the alarms, and records every apnea with its length and the lowest heart rate and SpO2 during it.
+NeoApnea Monitor is a browser-based research prototype for exploring chest movement, heart rate and oxygen saturation signals. The specified target population is full-term newborn infants after the first 24 hours following birth. An accelerometer and pulse oximeter feed an Arduino Mega; the browser plots the signals, sounds operational alarms and records extended pauses in detected chest movement.
 
 It started as a student project and was rebuilt in 2026 for public release.
 
@@ -47,7 +47,7 @@ Any static file server pointed at `app/` works as well, for example `python3 -m 
 
 | | |
 |---|---|
-| **Breathing** | A chest sample above a threshold counts as a breath. Warning after 10 s without one, apnea alarm after 20 s. Breathing rate over the last 30 s. |
+| **Breathing** | Browser-side three-axis respiratory analysis selects one stable axis. Warning after 10 s and no-breath alarm after 20 s without detected chest movement, while valid samples are present. |
 | **Heart rate** | From the pulse wave: 8 Hz low-pass, peak detection, median of the last 8 beat intervals. Alarm below 100 or above 180 bpm. |
 | **SpO2** | Reported by the sensor once a second. Alarm below 80 %. |
 | **Episodes** | Every pause longer than 20 s is recorded when breathing resumes: length, start, heart rate (min, max, mean) and SpO2 (min, mean). |
@@ -65,7 +65,7 @@ Any static file server pointed at `app/` works as well, for example `python3 -m 
 | Part | Role | Placement |
 |---|---|---|
 | Arduino Mega 2560 | Samples both sensors and streams them over USB | Outside the incubator |
-| MPU-6050 breakout (GY-521) | 3-axis accelerometer; the z axis follows chest motion | On a band around the chest, at the level of the diaphragm |
+| MPU-6050 breakout (GY-521) | 3-axis accelerometer; the browser selects the clearest axis | On a band around the chest, at the level of the diaphragm |
 | MAX30102 breakout | Red and infrared PPG: the pulse wave and SpO2 | On a finger |
 | USB-B cable, jumper wires | | |
 
@@ -105,15 +105,23 @@ Open the app in Chrome or Edge on a desktop (Web Serial is not available in Safa
 </p>
 <p align="center"><sub><b>Figure 5.</b> Detection on the built-in simulator: from the chest signal to a saved apnea record.</sub></p>
 
-The usual clinical definition of apnea of prematurity is a pause in breathing of 20 s or more, or a shorter one with bradycardia, cyanosis or pallor [1]. The monitor records pauses longer than 20 s and alarms on the heart rate and SpO2 separately, so a shorter pause with a slow heart or a desaturation still raises an alarm.
+The intended population specified for this prototype is full-term newborns (gestational age ≥37 weeks), with monitoring beginning after the first 24 hours following birth. Supplied reference ranges (RR 30–60 breaths/min and HR 120–160 bpm, with the stated sleep/activity context) are informational only; they do not replace operational alarm settings. The accelerometer detects chest movement, not airflow, and cannot confirm a clinical diagnosis of apnea.
 
 Everything runs in [`app/js/engine.js`](app/js/engine.js), which has no DOM code, so the app, the tests and the figures above all use the same implementation. The figures are rendered from the monitor's output on the built-in simulator ([`docs/figures`](docs/figures)).
 
 | Setting | Value | |
 |---|---|---|
-| `breathThreshold` | 17500 raw counts | about 1.07 g on the z axis; above it a sample counts as a breath |
-| `pauseWarningS` | 10 s | warning |
-| `pauseApneaS` | 20 s | apnea alarm; longer pauses are recorded |
+| `fsChest` | 100 Hz | MPU-6050 output rate: 1 kHz internal rate / (1 + divider 9) with DLPF enabled |
+| respiratory window | 12 s | rolling FFT window; 0.083 Hz bins before zero padding (about 5 breaths/min resolution) |
+| respiratory filter | 0.15–2.0 Hz | second-order high-pass plus fourth-order low-pass; lower cutoff retains slower components |
+| Savitzky–Golay | 11 samples, order 2 | about 110 ms smoothing before zero-phase filtering |
+| analysis update | 0.25 s | overlapping windows balance rate stability and pause response |
+| FFT search | 0.2–2.0 Hz | engineering analysis band, wider than supplied RR reference values |
+| quality gate | amplitude-to-noise, spectral prominence, cycle consistency; score ≥0.38 | configurable engineering heuristic; not validated on recorded newborn data |
+
+The browser removes the per-axis mean, applies Savitzky–Golay smoothing and zero-phase Butterworth high/low-pass filters, then uses a Hann-window FFT to find the dominant frequency in each axis. Time-domain peaks use adaptive prominence from measured noise and signal spread. A doubled spectral peak is accepted as a sub-harmonic correction only when temporal peaks independently support it. The axis score combines spectral prominence, amplitude-to-noise and cycle consistency; a new axis must score at least 35% better in three consecutive windows before selection changes. The RespiRater source inspected for this adaptation uses an AccX path, Savitzky–Golay (31, order 3), a 0.5 Hz second-order high-pass, 5 s windows, a 0.5–4 Hz FFT search and peak spacing/prominence, then divides computed rates by four. That source did not implement three-axis selection or sub-harmonic correction in the inspected file; NeoApnea’s code is an independent implementation and uses lower cutoffs and a longer window for its engineering target. The 12 s window improves frequency resolution but delays initial classification; it updates at 0.25 s once full.
+| `pauseWarningS` | 10 s | no detected chest movement warning |
+| `pauseApneaS` | 20 s | operational no-breath alarm; longer pauses are recorded |
 | `hrLow`, `hrHigh` | 100, 180 bpm | heart-rate alarm limits |
 | `spo2Low` | 80 % | SpO2 alarm limit |
 | `windowS` | 15 s | signal shown, and used for the heart rate |
@@ -134,22 +142,24 @@ Each recorded episode has these fields, in the app and in the CSV and JSON expor
 ## Serial protocol
 
 <p align="center">
-  <img src="docs/img/serial-frame.png" alt="Serial frame: Buffer: followed by 29 values, a start marker 1, two chest samples, 25 PPG samples and an end marker 1, every 0.25 s; and SPO2= value, valid flag after every 100 PPG samples." width="100%">
+  <img src="docs/img/serial-frame.png" alt="Legacy integrated serial frame, retained for reference; current firmware sends accelerometer and PPG streams independently." width="100%">
 </p>
-<p align="center"><sub><b>Figure 6.</b> Serial frame sent by the firmware every 0.25 s, and the SpO₂ line sent once a second.</sub></p>
+<p align="center"><sub><b>Figure 6.</b> Legacy integrated frame layout for reference. Current firmware emits independent 100 Hz accelerometer records and 4 Hz PPG frames.</sub></p>
 
 ```
-Buffer: 1, az0, az1, red0, red1, ..., red24, 1    every 0.25 s
+ACC: sequence, millis, ax, ay, az                  every 10 ms
+PPG: 1, red0, red1, ..., red24, 1                 every 0.25 s
 SPO2= 96, 1                                       after every 100 PPG samples
 ```
 
-Text at 57600 baud, one line per message. A `Buffer` line carries a start marker, two chest samples (z axis, raw counts), 25 PPG samples (red LED) and an end marker; lines with any other shape are dropped. `SPO2` carries the value and a validity flag. Any other line, such as the start-up messages, is ignored. [`app/js/simulator.js`](app/js/simulator.js) produces the same lines.
+Text at 115200 baud, one line per message. `ACC` includes a sequence number, device timestamp and raw three-axis counts. `PPG` preserves the start/end markers and 25 red LED values but is decoupled from accelerometer timing. `SPO2` carries the value and validity flag. The browser accepts legacy `Buffer` frames but marks respiratory quality unavailable because they lack X/Y data and reliable sample timing. Sequence gaps, duplicates, out-of-order records and irregular intervals invalidate and restart the respiratory window; disconnected or invalid data are not interpreted as confirmed absent movement. The simulator produces the current format.
 
 ## Project layout
 
 ```
 app/                       the monitor: a static site, no build step
-  js/engine.js             breath detection, alarms, episodes, trend
+  js/engine.js             protocol integration, alarms, episodes, trend
+  js/respiration.js        three-axis smoothing, filtering, FFT and cycle quality
   js/signal.js             low-pass filter, peak detection, heart rate
   js/protocol.js           serial line parser
   js/simulator.js          simulated sensors
@@ -169,22 +179,23 @@ npm test                        # or: node --test 'tests/*.test.mjs'
 node docs/figures/build.mjs     # re-render docs/img (needs Google Chrome or Chromium)
 ```
 
-The tests run the simulator through the engine and check the serial parser, the heart rate from 80 to 220 bpm, that normal breathing raises no alarm, that a 10 to 20 s pause warns without being recorded, that a 25 s apnea is recorded with its length, start and heart-rate and SpO2 minima, the summary windows, and patient storage.
+The tests run the simulator through the engine and check serial parsing, heart rate from 80 to 220 bpm, X/Y/Z selection, rates and low-amplitude breathing, sample loss and duplicate/out-of-order rejection, 10 s warning and 20 s event settings, episode recording, trend summaries and patient storage. Synthetic scenarios are software checks only.
 
 ## Limitations
 
 - **No clinical validation.** The monitor was checked on a bench rig that rocks the accelerometer up and down, and with synthetic signals. Neither shows how it would perform on an infant.
-- **Breath detection is a fixed threshold on the raw z axis.** It depends on how the sensor sits on the chest. The MPU-6050 is not sensitive enough for a preterm infant's breathing; the bench tests used larger movements than a baby makes.
+- **Respiratory processing is not clinically validated.** Filter, axis-score, prominence and quality parameters are engineering starting values. They need validation against recorded signals and physical chest-motion testing; low-amplitude movement may be missed.
 - **Obstructive apnea is missed.** When the airway is blocked the chest keeps moving while no air flows, so a chest-motion sensor still sees breathing.
 - **SpO2 is unvalidated.** SparkFun's `maxim_heart_rate_and_oxygen_saturation()` assumes 25 samples per second but is fed 100. The MAX30102 is not a validated neonatal oximeter, and neonatal probes go on a hand or foot.
 - **The pulse wave is sensitive to movement**, and so is the heart rate taken from it.
-- **Firmware details.** The accelerometer timer fires at 10 Hz but each frame carries the latest two readings, so the stream has 8 chest samples per second and about one reading in five is dropped. PPG samples are sent as 16-bit integers; readings above 32767 would wrap.
+- **Firmware timing.** The MPU-6050 is configured for DLPF_CFG 4 (nominal 21 Hz accelerometer bandwidth), divider 9 and ±2 g. With the filter enabled, the 1 kHz internal sample clock yields 100 Hz. FIFO overrun creates a sequence gap; actual timing and bus behavior need bench validation.
+- **Signal interpretation.** The MPU-6050 measures chest movement, not airflow; obstructive apnea with continued effort can be missed. Missing samples, motion artifact, disconnection and absence of detected movement are separate conditions.
 - **Records stay in one browser.** They are kept unencrypted in `localStorage` and are lost if the browser's site data is cleared; export them to keep them.
 
 ## Next steps
 
 - Test the heart-rate and bradycardia logic on the [PhysioNet Preterm Infant Cardio-Respiratory Signals Database](https://physionet.org/content/picsdb/) [2]: ECG and respiration from 10 preterm infants, with annotated bradycardias.
-- Bench-test breath detection with a neonatal breathing simulator and a more sensitive motion sensor, and calibrate the threshold to each placement instead of fixing it.
+- Validate the browser DSP with recorded three-axis signals and bench-test the MPU-6050 FIFO and 100 Hz sample timing.
 - Any test on infants needs approval from an ethics committee.
 
 ## References

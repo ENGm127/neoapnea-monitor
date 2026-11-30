@@ -113,8 +113,7 @@ export function findPeaks(x, { distance = 1, minProminence = 0 } = {}) {
  * pulse peaks, or 0 if fewer than two peaks are found.
  *
  * Using only the most recent beats (3-6 s) lets a bradycardia show within
- * seconds. Peaks must be at least 0.25 s apart (up to 240 bpm, above the
- * normal range of a preterm infant) and stand out by 30% of the signal's
+ * seconds. Peaks must be at least 0.25 s apart (up to 240 bpm) and stand out by 30% of the signal's
  * 5-95 percentile range.
  */
 export function heartRate(ppg, sampleHz, lastBeats = 8) {

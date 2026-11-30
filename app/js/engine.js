@@ -2,26 +2,27 @@
 // apnea episodes. Pure logic with no DOM, shared by the app, the tests and
 // the README figures.
 
-import { parseFrame, parseSpo2 } from "./protocol.js";
+import { parseAcceleration, parseFrame, parseSpo2 } from "./protocol.js";
 import { butterworthLowpass4, filtfilt, heartRate } from "./signal.js";
+import { AxisSelector, RESPIRATION, analyzeAxis } from "./respiration.js";
 
 export const SETTINGS = {
-  fsChest: 8,               // chest samples per second
+  fsChest: 100,             // MPU-6050 samples per second
   fsPpg: 100,               // PPG samples per second
-  breathThreshold: 17500,   // raw z-axis counts (16384 = 1 g); a sample above it is a breath
-  pauseWarningS: 10,        // warning after this many seconds without a breath
-  pauseApneaS: 20,          // apnea alarm; a pause longer than this is recorded as an episode
+  respirationWindowS: RESPIRATION.windowS,
+  accelTimeoutMs: 250,      // 25 missed 100 Hz sample periods invalidate current data
+  pauseWarningS: 10,        // warning after this long without detected chest movement
+  pauseApneaS: 20,          // operational no-breath alarm; longer pauses are recorded
   hrLow: 100,               // heart-rate alarm limits, bpm
   hrHigh: 180,
   spo2Low: 80,              // SpO2 alarm limit, %
   windowS: 15,              // seconds of signal shown and used for heart rate
   trendEveryS: 15,          // a heart-rate and SpO2 trend point is stored every 15 s
-  rateWindowS: 30,          // breathing rate is counted over the last 30 s
   ppgCutoffHz: 8,           // low-pass applied to the pulse wave
 };
 
 /** Breathing alarm levels, in increasing order of urgency. */
-export const BREATHING = { ok: "ok", warning: "warning", apnea: "apnea" };
+export const BREATHING = { ok: "ok", warning: "warning", apnea: "apnea", invalid: "invalid" };
 
 const mean = (v) => v.reduce((a, b) => a + b, 0) / v.length;
 
@@ -46,6 +47,20 @@ export class Monitor {
     this.ppgT = [];
     this.ppgShown = [];
     this.nChest = 0;
+    this.axes = { x: [], y: [], z: [] };
+    this.axisT = [];
+    this.axisResults = { x: null, y: null, z: null };
+    this.selectedAxis = null;
+    this.axisSelector = new AxisSelector();
+    this.lastSequence = null;
+    this.lastDeviceMs = null;
+    this.lastSampleTimeS = null;
+    this.sampleErrors = { missing: 0, duplicate: 0, outOfOrder: 0, irregular: 0 };
+    this.signalValid = false;
+    this.timelineS = 0;
+    this.lastDetectedSample = -1;
+    this.respirationStartT = null;
+    this.apneaPending = false;
     this.nPpg = 0;
     // Latest values
     this.hr = 0;              // 0 until the first full window
@@ -53,9 +68,7 @@ export class Monitor {
     this.breathing = BREATHING.ok;
     this.hrAlarm = false;
     this.spo2Alarm = false;
-    this.lastBreath = null;   // seconds since start of the last sample above the threshold
-    this.breathOnsets = [];   // seconds since start of each breath
-    this.wasAbove = false;
+    this.lastBreath = null;   // time of last accepted respiratory cycle
     // One value per frame (0.25 s) for the whole session
     this.hrHistory = [];
     this.spo2History = [];
@@ -75,7 +88,7 @@ export class Monitor {
 
   /** Seconds of signal received. */
   get elapsed() {
-    return this.nChest / this.s.fsChest;
+    return this.timelineS;
   }
 
   /** Wall-clock ms at `seconds` since the start of monitoring. */
@@ -83,26 +96,33 @@ export class Monitor {
     return this.startedAt + seconds * 1000;
   }
 
-  /** Seconds since the last breath, counting from the start before the first one. */
+  /** Seconds since the last detected respiratory cycle, while signal quality is valid. */
   get pauseS() {
-    return this.elapsed - (this.lastBreath ?? 0);
+    if (!this.signalValid) return null;
+    const anchor = this.lastBreath ?? this.respirationStartT;
+    return anchor === null ? null : this.elapsed - anchor;
   }
 
-  /** Breaths per minute over the last rateWindowS seconds, or null in the first 10 s. */
+  /** Current FFT/peak respiratory-rate estimate, or null until signal quality is adequate. */
   get breathsPerMin() {
     if (this.elapsed < 10) return null;
-    const span = Math.min(this.s.rateWindowS, this.elapsed);
-    const since = this.elapsed - span;
-    const n = this.breathOnsets.filter((t) => t > since).length;
-    return Math.round((n * 60) / span);
+    if (!this.signalValid || this.selectedAxis === null) return null;
+    const rate = this.axisResults[this.selectedAxis]?.rate;
+    return rate === null || rate === undefined ? null : Math.round(rate);
   }
 
   /** Feeds one line from the device. Returns "frame", "spo2" or null if it was ignored. */
   feed(line) {
     line = line.trim();
+    const acceleration = parseAcceleration(line);
+    if (acceleration) {
+      this.processAcceleration(acceleration);
+      return "acceleration";
+    }
     const frame = parseFrame(line);
     if (frame) {
-      this.processFrame(frame.chest, frame.ppg);
+      if (frame.chest.length) this.processFrame(frame.chest, frame.ppg);
+      else this.processPpg(frame.ppg);
       return "frame";
     }
     const spo2 = parseSpo2(line);
@@ -115,21 +135,26 @@ export class Monitor {
   }
 
   processFrame(chestSamples, ppgSamples) {
-    const s = this.s;
-    const fresh = [];
+    // Old integrated firmware frames cannot provide verified three-axis timing.
     for (const v of chestSamples) {
-      const t = this.nChest / s.fsChest;
       this.chest.push(v);
-      this.chestT.push(t);
-      fresh.push([t, v]);
+      this.chestT.push(this.timelineS);
+      this.timelineS += 1 / 8; // legacy frame stream carried 8 z-only samples/s
       this.nChest++;
     }
+    this.signalValid = false;
+    this.setBreathing(BREATHING.invalid);
+    this.processPpg(ppgSamples);
+  }
+
+  processPpg(ppgSamples) {
+    const s = this.s;
     for (const v of ppgSamples) {
       this.ppg.push(v);
       this.ppgT.push(this.nPpg / s.fsPpg);
       this.nPpg++;
     }
-    const windowFull = this.chest.length >= s.fsChest * s.windowS;
+    const windowFull = this.ppg.length >= s.fsPpg * s.windowS;
     const trim = (arr, n) => { if (arr.length > n) arr.splice(0, arr.length - n); };
     trim(this.chest, s.fsChest * s.windowS);
     trim(this.chestT, s.fsChest * s.windowS);
@@ -149,33 +174,109 @@ export class Monitor {
     this.spo2History.push(this.spo2);
     this.frames++;
 
-    this.detectBreaths(fresh);
-
-    if (windowFull && this.nChest % (s.fsChest * s.trendEveryS) === 0) this.storeTrend();
+    if (windowFull && this.frames % Math.max(1, Math.round(s.trendEveryS * 4)) === 0) this.storeTrend();
     this.emit("frame", this);
   }
 
-  /** A breath is a chest sample above the threshold; the alarm grows with the time since the last one. */
-  detectBreaths(samples) {
-    const s = this.s;
-    for (const [t, v] of samples) {
-      const above = v > s.breathThreshold;
-      if (above) {
-        if (!this.wasAbove) this.breathOnsets.push(t);
-        if (this.breathing === BREATHING.apnea && this.lastBreath !== null) {
-          this.recordEpisode(this.lastBreath, t - this.lastBreath, t);
-        }
-        this.lastBreath = t;
-        this.setBreathing(BREATHING.ok);
-      } else {
-        const pause = t - (this.lastBreath ?? 0);
-        if (pause > s.pauseApneaS) this.setBreathing(BREATHING.apnea);
-        else if (pause > s.pauseWarningS) this.setBreathing(BREATHING.warning);
+  processAcceleration({ sequence, timeMs, axes }) {
+    let sampleIntervalMs = 10;
+    if (this.lastSequence !== null) {
+      const sequenceDelta = (sequence - this.lastSequence + 0x100000000) % 0x100000000;
+      if (sequenceDelta === 0) { this.sampleErrors.duplicate++; return; }
+      if (sequenceDelta > 0x7fffffff) { this.sampleErrors.outOfOrder++; return; }
+      sampleIntervalMs = (timeMs - this.lastDeviceMs + 0x100000000) % 0x100000000;
+      if (sequenceDelta !== 1 || sampleIntervalMs < 8 || sampleIntervalMs > 12) {
+        if (sequenceDelta > 1) this.sampleErrors.missing += sequenceDelta - 1;
+        this.sampleErrors.irregular++;
+        this.resetRespiratoryWindow();
+        this.signalValid = false;
+        this.setBreathing(BREATHING.invalid);
       }
-      this.wasAbove = above;
     }
-    const keepFrom = this.elapsed - s.rateWindowS;
-    while (this.breathOnsets.length && this.breathOnsets[0] <= keepFrom) this.breathOnsets.shift();
+    this.lastSequence = sequence;
+    this.lastDeviceMs = timeMs;
+    this.lastSampleWallMs = performance.now();
+    const t = this.lastSampleTimeS === null ? 0 : this.lastSampleTimeS + sampleIntervalMs / 1000;
+    this.lastSampleTimeS = t;
+    if (this.respirationStartT === null) this.respirationStartT = t;
+    this.timelineS = Math.max(this.timelineS, t);
+    const cap = Math.round(this.s.fsChest * this.s.respirationWindowS);
+    this.axisT.push(t);
+    for (const axis of ["x", "y", "z"]) {
+      this.axes[axis].push(axes[axis]);
+      if (this.axes[axis].length > cap) this.axes[axis].shift();
+    }
+    if (this.axisT.length > cap) this.axisT.shift();
+    this.nChest++;
+    if (this.axes.x.length === cap && this.nChest % Math.round(this.s.fsChest * RESPIRATION.updateS) === 0) {
+      for (const axis of ["x", "y", "z"]) this.axisResults[axis] = analyzeAxis(this.axes[axis], this.s.fsChest);
+      this.selectedAxis = this.axisSelector.choose(this.axisResults);
+      const quiet = ["x", "y", "z"].every((axis) => this.axisResults[axis].rawSpread <= Math.max(1, this.axisResults[axis].rawNoiseAmplitude * RESPIRATION.quietNoiseRatio));
+      if (this.selectedAxis === null && quiet) {
+        // With continuous sequenced samples, a quiet chest is evidence of no
+        // detected movement. Choose the least noisy axis; do not use this path
+        // after a communication gap because the window has been reset.
+        this.selectedAxis = ["x", "y", "z"].sort((a, b) => this.axisResults[a].spread - this.axisResults[b].spread)[0];
+        this.axisSelector.selected = this.selectedAxis;
+      }
+      if (this.selectedAxis) {
+        const result = this.axisResults[this.selectedAxis];
+        this.signalValid = result.quality >= RESPIRATION.minimumQuality || quiet;
+        this.chest = this.axes[this.selectedAxis].slice();
+        this.chestT = this.axisT.slice();
+        if (result.quality >= RESPIRATION.minimumQuality) this.detectRespiratoryCycles(result);
+      } else this.signalValid = false;
+    }
+    this.timelineS = Math.max(this.timelineS, t + 1 / this.s.fsChest);
+    if (!this.signalValid) this.setBreathing(BREATHING.invalid);
+    else this.updatePauseState(t);
+    this.emit("frame", this);
+  }
+
+  /** Mark a stopped accelerometer stream unavailable instead of extending an apnea by timeout. */
+  checkDataTimeout(nowMs = performance.now()) {
+    if (this.lastSampleWallMs === null || this.lastSampleWallMs === undefined) return false;
+    if (nowMs - this.lastSampleWallMs <= this.s.accelTimeoutMs) return false;
+    this.lastSampleWallMs = null;
+    this.signalValid = false;
+    this.resetRespiratoryWindow();
+    this.setBreathing(BREATHING.invalid);
+    this.emit("frame", this);
+    return true;
+  }
+
+  resetRespiratoryWindow() {
+    this.axes = { x: [], y: [], z: [] };
+    this.axisT = [];
+    this.axisResults = { x: null, y: null, z: null };
+    this.selectedAxis = null;
+    this.axisSelector = new AxisSelector();
+    this.lastBreath = null;
+    this.respirationStartT = null;
+    this.apneaPending = false;
+    this.lastDetectedSample = this.nChest;
+  }
+
+  detectRespiratoryCycles(result) {
+    const base = this.nChest - this.axes[this.selectedAxis].length;
+    for (const peak of result.peaks) {
+      const index = base + peak;
+      if (index <= this.lastDetectedSample) continue;
+      const t = this.axisT[peak];
+      this.lastDetectedSample = index;
+      if (this.apneaPending && this.lastBreath !== null) this.recordEpisode(this.lastBreath, t - this.lastBreath, t);
+      this.apneaPending = false;
+      this.lastBreath = t;
+      this.setBreathing(BREATHING.ok);
+    }
+  }
+
+  updatePauseState(t) {
+    const anchor = this.lastBreath ?? this.respirationStartT;
+    if (anchor === null) return;
+    const pause = t - anchor;
+    if (pause > this.s.pauseApneaS) { this.apneaPending = true; this.setBreathing(BREATHING.apnea); }
+    else if (pause > this.s.pauseWarningS) this.setBreathing(BREATHING.warning);
   }
 
   setBreathing(level) {
@@ -187,7 +288,7 @@ export class Monitor {
 
   /** Summarises an apnea that started at `start` s and lasted `pause` s, ending at `end` s. */
   recordEpisode(start, pause, end) {
-    const perS = this.s.fsChest / 2; // history values per second: one per frame of 2 chest samples
+    const perS = 4; // HR and SpO2 history is sampled once per 0.25 s PPG frame
     const first = Math.floor(start * perS);
     const last = Math.floor(end * perS) + 1;
     const hr = this.hrHistory.slice(first, last).filter((h) => h > 0);
@@ -209,7 +310,7 @@ export class Monitor {
 
   /** Stores the latest values and the extremes of the last trendEveryS seconds. */
   storeTrend() {
-    const block = Math.round((this.s.trendEveryS * this.s.fsChest) / 2);
+    const block = Math.round(this.s.trendEveryS * 4);
     const hr = this.hrHistory.slice(-block).filter((h) => h > 0);
     const spo2 = this.spo2History.slice(-block).filter((v) => v !== null);
     const point = {

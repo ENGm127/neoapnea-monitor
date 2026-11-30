@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { Monitor } from "../app/js/engine.js";
-import { formatFrame, parseFrame, parseSpo2 } from "../app/js/protocol.js";
+import { formatAcceleration, formatFrame, formatPpgFrame, parseAcceleration, parseFrame, parseSpo2 } from "../app/js/protocol.js";
 import { Simulator } from "../app/js/simulator.js";
 
 const VALID = "Buffer: 1, 16500, 16200, " + Array(25).fill("20000").join(", ") + ", 1";
@@ -37,14 +37,27 @@ test("formatFrame and parseFrame round-trip", () => {
   assert.deepEqual(parseFrame(formatFrame([16384, 17000], ppg)), { chest: [16384, 17000], ppg });
 });
 
+test("timestamped three-axis samples round-trip and reject invalid timing fields", () => {
+  const line = formatAcceleration(12, 120, -50, 20, 16384);
+  assert.deepEqual(parseAcceleration(line), { sequence: 12, timeMs: 120, axes: { x: -50, y: 20, z: 16384 } });
+  assert.equal(parseAcceleration("ACC: 12, 120, 0, bad, 1"), null);
+});
+
+test("independent PPG frame keeps the existing payload marker structure", () => {
+  const ppg = Array.from({ length: 25 }, (_, i) => 20000 + i);
+  assert.deepEqual(parseFrame(formatPpgFrame(ppg)), { chest: [], ppg, legacy: false });
+});
+
 test("the simulator speaks the firmware protocol", () => {
   const sim = new Simulator();
   const lines = [];
-  while (lines.length < 200) lines.push(...sim.nextLines());
-  const frames = lines.filter((l) => l.startsWith("Buffer: "));
+  while (lines.length < 300) lines.push(...sim.nextLines());
+  const frames = lines.filter((l) => l.startsWith("PPG: "));
+  const acceleration = lines.filter((l) => l.startsWith("ACC: "));
   const spo2 = lines.filter((l) => l.startsWith("SPO2= "));
-  assert.ok(frames.length > 150 && spo2.length > 30);
+  assert.ok(frames.length > 10 && acceleration.length > 200 && spo2.length > 2);
   assert.ok(frames.every((l) => parseFrame(l) !== null));
+  assert.ok(acceleration.every((l) => parseAcceleration(l) !== null));
   assert.ok(spo2.every((l) => parseSpo2(l) !== null));
 });
 

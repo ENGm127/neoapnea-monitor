@@ -1,6 +1,6 @@
 // Reads the Arduino over USB with the Web Serial API (Chrome and Edge on desktop).
 
-export const BAUD_RATE = 57600; // must match Serial.begin() in the firmware
+export const BAUD_RATE = 115200; // timestamped 100 Hz 3-axis frames plus independent PPG
 
 export const serialSupported = () => typeof navigator !== "undefined" && "serial" in navigator;
 

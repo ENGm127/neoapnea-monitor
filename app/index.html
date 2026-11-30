@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>NeoApnea Monitor</title>
-  <meta name="description" content="Open-source apnea monitor for preterm infants. Runs in the browser with a built-in simulator, or reads the Arduino over Web Serial.">
+  <meta name="description" content="NeoApnea Monitor research prototype for exploring newborn chest movement, heart rate and oxygen signals in a browser simulator or over Arduino serial.">
   <meta name="theme-color" content="#ffffff">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="brand.css">
@@ -14,8 +14,7 @@
 <body>
   <header class="top">
     <a class="brand" href="https://github.com/abrilcode/neoapnea-monitor" title="NeoApnea Monitor on GitHub">
-      <img src="mark.svg" alt="" width="34" height="34">
-      <span class="word"><b>NeoApnea Monitor</b><small>Neonatal apnea detection · research prototype</small></span>
+      <img class="brand-logo" src="neoapnea-logo.png" alt="NeoApnea Monitor">
     </a>
 
     <div class="source">
@@ -70,7 +69,7 @@
       <div class="trace">
         <div class="panel-head">
           <span class="title"><i class="tag">A</i>Chest motion</span>
-          <span class="hint">MPU-6050 · z axis · 8 samples/s</span>
+          <span class="hint">MPU-6050 · X / Y / Z · 100 samples/s</span>
         </div>
         <div class="canvas-box"><canvas id="chart-chest" aria-label="Chest motion waveform"></canvas></div>
       </div>

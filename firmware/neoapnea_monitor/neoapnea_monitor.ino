@@ -1,178 +1,180 @@
 /*
- * NeoApnea Monitor firmware: an open-source apnea monitor for preterm infants.
+ * NeoApnea Monitor research-prototype firmware for Arduino Mega 2560.
+ * The MPU-6050 FIFO supplies timestamped raw X/Y/Z acceleration at 100 Hz;
+ * respiratory processing remains in the browser. MAX30102 acquisition and
+ * its existing 200 Hz / 2-sample averaging setup are retained.
  *
- * Reads chest movement from an accelerometer and a pulse (PPG) signal from a
- * pulse oximeter, and streams both over USB serial to the NeoApnea Monitor
- * app, which plots them and runs the apnea, heart-rate and SpO2 alarms.
+ * MPU-6050: address 0x68; DLPF_CFG=4 (21 Hz accel bandwidth), SMPLRT_DIV=9
+ * (1 kHz internal rate / (1 + 9) = 100 Hz with DLPF enabled), ±2 g.
+ * FIFO is used so sensor acquisition continues during serial or PPG work.
+ * Mega and MAX30102 share the I2C bus (SDA 20, SCL 21).
  *
- * Board: Arduino Mega 2560 (ATmega2560).
- *
- * Wiring: both sensors share the I2C bus, SDA on pin 20 and SCL on pin 21.
- *   MPU-6050 accelerometer (GY-521 breakout), address 0x68, on the chest.
- *   MAX30102 pulse oximeter, address 0x57, on a finger.
- *
- * Libraries (Arduino Library Manager):
- *   "MPU6050" by Electronic Cats                             -> MPU6050.h
- *   "SparkFun MAX3010x Pulse and Proximity Sensor Library"   -> MAX30105.h, spo2_algorithm.h
- *
- * Sampling:
- *   Accelerometer: only the z axis is used. Timer1 sets a flag 10 times per
- *   second (16 MHz / 256 / 6250) and the loop reads the sensor on each flag.
- *   A frame carries the latest two readings, so the stream holds 8
- *   accelerometer samples per second.
- *   Pulse oximeter: red and infrared at 200 Hz with 2-sample averaging,
- *   100 samples per second.
- *
- * Serial output at 57600 baud:
- *   Buffer: 1, az0, az1, red0, ..., red24, 1    every 0.25 s, 29 values;
- *                                               the first and last are 1,
- *                                               start and end markers
- *   SPO2= <value>, <valid>                      after every 100 PPG samples;
- *                                               valid is 1 or 0
- * Lines that start with anything else are status messages; the app ignores them.
- *
- * Known limitations:
- *   SparkFun's maxim_heart_rate_and_oxygen_saturation() assumes 25 samples
- *   per second (FreqS in spo2_algorithm.h), but it is given 100 samples taken
- *   at 100 Hz, so treat the SpO2 it returns as unvalidated.
- *   Red and infrared samples are stored as 16-bit int, so readings must stay
- *   below 32768 to arrive unchanged.
+ * Serial at 115200 baud:
+ *   ACC: sequence, millis, ax, ay, az    each 10 ms
+ *   PPG: 1, red0 ... red24, 1            each 0.25 s
+ *   SPO2= value, valid                   each 100 averaged PPG samples
+ * Legacy Buffer lines remain accepted by the browser parser.
  */
-
-#include "Wire.h"
-#include "MPU6050.h"
+#include <Wire.h>
 #include "MAX30105.h"
 #include "spo2_algorithm.h"
 
-MPU6050 accelerometer;
+const uint8_t MPU = 0x68;
+const uint8_t PPG_PER_FRAME = 25;
+const uint16_t SPO2_WINDOW = 100;
+const uint32_t SERIAL_BAUD = 115200;
+const uint8_t REG_FIFO_EN = 0x23;
+const uint8_t REG_USER_CTRL = 0x6A;
+const uint8_t REG_PWR_MGMT_1 = 0x6B;
+const uint8_t REG_CONFIG = 0x1A;
+const uint8_t REG_SMPLRT_DIV = 0x19;
+const uint8_t REG_ACCEL_CONFIG = 0x1C;
+const uint8_t REG_INT_STATUS = 0x3A;
+const uint8_t REG_FIFO_COUNT_H = 0x72;
+const uint8_t REG_FIFO_R_W = 0x74;
+
 MAX30105 oximeter;
-
-const int PPG_PER_FRAME = 25;              // red samples in one frame, 0.25 s at 100 Hz
-const int ACC_PER_FRAME = 2;               // accelerometer samples in one frame
-const int FRAME_LENGTH = 1 + ACC_PER_FRAME + PPG_PER_FRAME + 1;
-const int SPO2_WINDOW = 100;               // samples per SpO2 estimate
-
-volatile bool accelerometerDue = false;    // set by the Timer1 interrupt
-
-int frame[FRAME_LENGTH];                   // start marker, z-axis samples, red samples, end marker
-
-int accSamples[ACC_PER_FRAME];
-int accCount = 0;
-bool accReady = false;
-
-int redSamples[PPG_PER_FRAME];
-int ppgCount = 0;
-bool ppgReady = false;
-
+uint32_t redSamples[PPG_PER_FRAME];
 uint32_t redWindow[SPO2_WINDOW];
 uint32_t irWindow[SPO2_WINDOW];
-int windowCount = 0;
-
+uint8_t ppgCount = 0;
+uint16_t windowCount = 0;
+uint32_t sequenceNumber = 0;
 int32_t spo2;
 int8_t spo2Valid;
-int32_t heartRate;       // also computed by the SparkFun algorithm; not sent
+int32_t heartRate;
 int8_t heartRateValid;
 
+bool writeMpu(uint8_t reg, uint8_t value) {
+  Wire.beginTransmission(MPU);
+  Wire.write(reg);
+  Wire.write(value);
+  return Wire.endTransmission() == 0;
+}
+
+uint8_t readMpu(uint8_t reg) {
+  Wire.beginTransmission(MPU);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return 0;
+  Wire.requestFrom(MPU, (uint8_t)1);
+  return Wire.available() ? Wire.read() : 0;
+}
+
+uint16_t fifoBytes() {
+  Wire.beginTransmission(MPU);
+  Wire.write(REG_FIFO_COUNT_H);
+  if (Wire.endTransmission(false) != 0) return 0;
+  Wire.requestFrom(MPU, (uint8_t)2);
+  if (Wire.available() < 2) return 0;
+  return ((uint16_t)Wire.read() << 8) | Wire.read();
+}
+
+bool readFifoAcceleration(int16_t &ax, int16_t &ay, int16_t &az) {
+  Wire.beginTransmission(MPU);
+  Wire.write(REG_FIFO_R_W);
+  if (Wire.endTransmission(false) != 0) return false;
+  Wire.requestFrom(MPU, (uint8_t)6);
+  if (Wire.available() < 6) return false;
+  ax = (int16_t)(((uint16_t)Wire.read() << 8) | Wire.read());
+  ay = (int16_t)(((uint16_t)Wire.read() << 8) | Wire.read());
+  az = (int16_t)(((uint16_t)Wire.read() << 8) | Wire.read());
+  return true;
+}
+
+void resetFifo() {
+  writeMpu(REG_USER_CTRL, 0x44); // FIFO enable plus reset
+  writeMpu(REG_USER_CTRL, 0x40);
+}
+
+void emitAcceleration() {
+  // Drain buffered sensor readings promptly. A FIFO overrun creates an explicit
+  // sequence gap; the browser invalidates its respiratory window on that gap.
+  const uint8_t status = readMpu(REG_INT_STATUS);
+  if (status & 0x10) {
+    uint16_t lostEstimate = fifoBytes() / 6;
+    if (lostEstimate == 0) lostEstimate = 1;
+    sequenceNumber += lostEstimate;
+    resetFifo();
+  }
+  uint16_t bytes = fifoBytes();
+  uint32_t sampleTimeMs = millis() - (uint32_t)((bytes / 6 > 0 ? bytes / 6 - 1 : 0) * 10UL);
+  while (bytes >= 6) {
+    int16_t ax, ay, az;
+    if (!readFifoAcceleration(ax, ay, az)) break;
+    Serial.print(F("ACC: "));
+    Serial.print(sequenceNumber++);
+    Serial.print(F(", "));
+    Serial.print(sampleTimeMs);
+    sampleTimeMs += 10;
+    Serial.print(F(", "));
+    Serial.print(ax); Serial.print(F(", "));
+    Serial.print(ay); Serial.print(F(", "));
+    Serial.println(az);
+    bytes -= 6;
+  }
+}
+
+void emitPpgFrame() {
+  Serial.print(F("PPG: 1"));
+  for (uint8_t i = 0; i < PPG_PER_FRAME; i++) {
+    Serial.print(F(", "));
+    Serial.print(redSamples[i]);
+  }
+  Serial.println(F(", 1"));
+}
+
 void setup() {
-  Serial.begin(57600);
+  Serial.begin(SERIAL_BAUD);
   Wire.begin();
-  accelerometer.initialize();
-  oximeter.begin();
+  Wire.setClock(400000);
 
-  // Timer1 in CTC mode with a 256 prescaler: compare match every
-  // 6250 ticks, 16 MHz / (256 * 6250) = 10 Hz.
-  cli();
-  TCCR1A = 0;
-  TCCR1B = 0;
-  TCNT1 = 0;
-  OCR1A = 6249;
-  TCCR1B |= (1 << WGM12);    // CTC mode
-  TCCR1B |= (1 << CS12);     // prescaler 256
-  TIMSK1 |= (1 << OCIE1A);   // enable the compare A interrupt
-  sei();
+  // Wake, choose the X-gyro PLL clock, DLPF_CFG 4, 100 Hz, ±2 g, accel FIFO.
+  writeMpu(REG_PWR_MGMT_1, 0x01);
+  delay(10);
+  const bool mpuReady = writeMpu(REG_CONFIG, 0x04) &&
+    writeMpu(REG_SMPLRT_DIV, 9) && writeMpu(REG_ACCEL_CONFIG, 0x00) &&
+    writeMpu(REG_FIFO_EN, 0x08) && writeMpu(REG_USER_CTRL, 0x40);
+  Serial.println(mpuReady ? F("Accelerometer ready") : F("Accelerometer configuration failed"));
 
-  if (accelerometer.testConnection()) {
-    Serial.println("Accelerometer ready");
-  } else {
-    Serial.println("Accelerometer not found");
+  if (!oximeter.begin(Wire, I2C_SPEED_FAST)) Serial.println(F("Pulse oximeter not found"));
+  else {
+    Serial.println(F("Pulse oximeter ready"));
+    byte ledBrightness = 60;
+    byte sampleAverage = 2;
+    byte ledMode = 2;
+    byte sampleRate = 200;
+    int pulseWidth = 69;
+    int adcRange = 4096;
+    oximeter.setup(ledBrightness, sampleAverage, ledMode, sampleRate, pulseWidth, adcRange);
   }
-  if (oximeter.begin() == false) {
-    Serial.println("Pulse oximeter not found");
-  } else {
-    Serial.println("Pulse oximeter ready");
-  }
-
-  byte ledBrightness = 60;   // 0 = off to 255 = 50 mA
-  byte sampleAverage = 2;    // 1, 2, 4, 8, 16 or 32
-  byte ledMode = 2;          // 1 = red only, 2 = red + IR, 3 = red + IR + green
-  byte sampleRate = 200;     // 50, 100, 200, 400, 800, 1000, 1600 or 3200
-  int pulseWidth = 69;       // 69, 118, 215 or 411 us
-  int adcRange = 4096;       // 2048, 4096, 8192 or 16384
-  oximeter.setup(ledBrightness, sampleAverage, ledMode, sampleRate, pulseWidth, adcRange);
-
-  frame[0] = 1;
-  frame[FRAME_LENGTH - 1] = 1;
 }
 
 void loop() {
-  if (accelerometerDue) {
-    int16_t ax, ay, az;
-    accelerometer.getAcceleration(&ax, &ay, &az);
-    accSamples[accCount] = az;
-    accCount++;
-    if (accCount == ACC_PER_FRAME) {
-      for (int i = 0; i < ACC_PER_FRAME; i++) {
-        frame[1 + i] = accSamples[i];
-      }
-      accCount = 0;
-      accReady = true;
-    }
-    accelerometerDue = false;
-  }
-
+  emitAcceleration();
   oximeter.check();
   while (oximeter.available()) {
-    redSamples[ppgCount] = oximeter.getFIFORed();
-    redWindow[windowCount] = redSamples[ppgCount];
-    // Through int, like the red samples, so the SpO2 estimate sees 16-bit values.
-    irWindow[windowCount] = (int)oximeter.getFIFOIR();
-    ppgCount++;
-    windowCount++;
+    const uint32_t red = oximeter.getFIFORed();
+    const uint32_t ir = oximeter.getFIFOIR();
+    redSamples[ppgCount++] = red;
+    redWindow[windowCount] = red;
+    irWindow[windowCount] = ir;
     oximeter.nextSample();
 
     if (ppgCount == PPG_PER_FRAME) {
-      for (int i = 0; i < PPG_PER_FRAME; i++) {
-        frame[1 + ACC_PER_FRAME + i] = redSamples[i];
-      }
+      emitPpgFrame();
       ppgCount = 0;
-      ppgReady = true;
     }
-
-    if (windowCount == SPO2_WINDOW) {
+    if (++windowCount == SPO2_WINDOW) {
       maxim_heart_rate_and_oxygen_saturation(irWindow, SPO2_WINDOW, redWindow, &spo2, &spo2Valid,
                                              &heartRate, &heartRateValid);
       windowCount = 0;
       Serial.print(F("SPO2= "));
       Serial.print(spo2, DEC);
-      Serial.print(", ");
+      Serial.print(F(", "));
       Serial.println(spo2Valid, DEC);
     }
   }
-
-  if (accReady && ppgReady) {
-    Serial.print("Buffer: ");
-    for (int i = 0; i < FRAME_LENGTH; i++) {
-      Serial.print(frame[i]);
-      if (i < FRAME_LENGTH - 1) {
-        Serial.print(", ");
-      }
-    }
-    Serial.println();
-    accReady = false;
-    ppgReady = false;
-  }
-}
-
-ISR(TIMER1_COMPA_vect) {
-  accelerometerDue = true;
+  // Drain accelerometer FIFO again after PPG work, including the occasional
+  // windowed SpO2 calculation, so foreground processing never loses samples.
+  emitAcceleration();
 }

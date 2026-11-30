@@ -189,6 +189,43 @@ export class Waveform extends Chart {
   }
 }
 
+/** Three accelerometer traces with the selected respiratory axis emphasized. */
+export class AxisWaveform extends Chart {
+  draw({ t, axes, selected }) {
+    this.last = { t, axes, selected };
+    const c = this.ctx, pad = { l: 52, r: 12, t: 12, b: 26 };
+    const w = this.w - pad.l - pad.r, h = this.h - pad.t - pad.b;
+    c.clearRect(0, 0, this.w, this.h);
+    if (!t.length || w <= 0 || h <= 0) return this.label("Waiting for 100 Hz three-axis signal", this.w / 2, this.h / 2, this.colors.faint, "center");
+    const t1 = Math.max(t.at(-1), 15), t0 = t1 - 15;
+    const lane = h / 3;
+    for (let row = 0; row < 3; row++) {
+      const axis = ["x", "y", "z"][row], values = axes[axis];
+      const color = axis === selected ? this.colors.breath : this.colors.faint;
+      const midY = pad.t + lane * (row + 0.5);
+      this.hline(pad.l, pad.l + w, midY, this.colors.grid);
+      this.label(`${axis.toUpperCase()}${axis === selected ? " · selected" : ""}`, 8, midY + 4, color, "left", axis === selected ? 600 : 400);
+      if (!values.length) continue;
+      const start = Math.max(0, t.length - values.length);
+      let lo = Infinity, hi = -Infinity;
+      for (let i = 0; i < values.length; i++) { const v = values[i] / 16384; lo = Math.min(lo, v); hi = Math.max(hi, v); }
+      const span = Math.max(0.01, hi - lo);
+      const Y = (v) => pad.t + lane * row + lane * 0.88 - ((v / 16384 - lo) / span) * lane * 0.76;
+      c.strokeStyle = color; c.globalAlpha = axis === selected ? 1 : 0.55; c.lineWidth = axis === selected ? 1.8 : 1.1;
+      c.beginPath();
+      let begun = false;
+      for (let i = 0; i < values.length; i++) {
+        const j = start + i;
+        if (t[j] < t0) continue;
+        const x = pad.l + (t[j] - t0) / 15 * w, y = Y(values[i]);
+        if (begun) c.lineTo(x, y); else { c.moveTo(x, y); begun = true; }
+      }
+      c.stroke(); c.globalAlpha = 1;
+    }
+    this.label(selected ? `Respiratory axis: ${selected.toUpperCase()}` : "Selecting reliable axis…", pad.l + w, 11, selected ? this.colors.breath : this.colors.faint, "right");
+  }
+}
+
 /** Heart rate (top lane) and SpO2 (bottom lane) trend points, with apnea markers. */
 export class TrendChart extends Chart {
   /** data: {points, episodes, from, to, hrLimits: [low, high], spo2Low} with times in ms. */

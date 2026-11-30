@@ -65,7 +65,8 @@ button.danger { color: var(--alarm); }
   background: var(--panel);
   border-bottom: 1px solid var(--line-strong);
 }
-.brand { display: inline-flex; align-items: center; gap: 12px; text-decoration: none; color: var(--text); }
+.brand { display: inline-flex; align-items: center; gap: 0; text-decoration: none; color: var(--text); }
+.brand-logo { display: block; width: auto; height: 56px; max-width: min(42vw, 185px); object-fit: contain; }
 .brand .word { display: flex; flex-direction: column; gap: 4px; }
 .brand .word b { font: 600 20px/1 var(--serif); letter-spacing: -0.005em; }
 .brand .word small { font: 400 11px/1 var(--mono); color: var(--faint); }
@@ -223,6 +224,7 @@ dialog::backdrop { background: rgb(17 24 39 / 0.35); }
   .top { flex-wrap: wrap; }
 }
 @media (max-width: 720px) {
+  .brand-logo { height: 48px; max-width: 155px; }
   .channel .hint, .source .eyebrow { display: none; }
   .source { border-left: 0; padding-left: 0; }
   .alarms { grid-template-columns: 1fr; }

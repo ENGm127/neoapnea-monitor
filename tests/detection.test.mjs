@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { BREATHING, SETTINGS, summarize } from "../app/js/engine.js";
+import { BREATHING, Monitor, SETTINGS, summarize } from "../app/js/engine.js";
 import { butterworthLowpass4, filtfilt, findPeaks, heartRate, percentile } from "../app/js/signal.js";
+import { AxisSelector } from "../app/js/respiration.js";
 import { run } from "./helpers.mjs";
 
 for (const bpm of [80, 120, 150, 180, 220]) {
@@ -67,7 +68,7 @@ test("no breath since the start raises the alarm", () => {
 test("a 25 s apnea is detected and recorded", () => {
   // Default scenario: 40 s of breathing, then a 25 s apnea with bradycardia and desaturation.
   const { monitor, events } = run(null, 100);
-  const levels = events.breathing.filter((l) => l !== BREATHING.ok);
+  const levels = events.breathing.filter((l) => l === BREATHING.warning || l === BREATHING.apnea);
   assert.deepEqual(levels.slice(0, 2), [BREATHING.warning, BREATHING.apnea]);
   assert.equal(events.breathing.at(-1), BREATHING.ok);
   assert.ok(events.hrAlarm.some(Boolean) && events.spo2Alarm.some(Boolean));
@@ -85,6 +86,82 @@ test("a 25 s apnea is detected and recorded", () => {
   const hrMin = Math.min(...events.trend.map((p) => p.hr_min).filter((v) => v !== null));
   assert.equal(spo2Min, e.spo2_min);
   assert.ok(hrMin <= e.hr_min);
+});
+
+test("clinical alarm settings remain unchanged", () => {
+  assert.equal(SETTINGS.pauseWarningS, 10);
+  assert.equal(SETTINGS.pauseApneaS, 20);
+  assert.equal(SETTINGS.hrLow, 100);
+  assert.equal(SETTINGS.hrHigh, 180);
+  assert.equal(SETTINGS.spo2Low, 80);
+});
+
+for (const [axis, rate, amplitude] of [["x", 35, 360], ["y", 50, 100], ["z", 60, 360]]) {
+  test(`three-axis DSP selects ${axis.toUpperCase()} and estimates ${rate} breaths/min`, () => {
+    const { monitor } = run([[35, true, 150, 96]], 30, {
+      simulator: { axis, breathsPerMin: rate, amplitude, noise: amplitude === 100 ? 10 : 28 },
+    });
+    assert.equal(monitor.selectedAxis, axis);
+    assert.ok(monitor.signalValid);
+    assert.ok(Math.abs(monitor.breathsPerMin - rate) <= 8, `got ${monitor.breathsPerMin}`);
+  });
+}
+
+test("sequenced missing samples invalidate respiratory quality without an apnea alarm", () => {
+  const { monitor } = run([[30, false, 150, 96]], 25, { simulator: { missingEvery: 500 } });
+  assert.ok(monitor.sampleErrors.missing > 0);
+  assert.equal(monitor.signalValid, false);
+  assert.notEqual(monitor.breathing, BREATHING.apnea);
+  assert.equal(monitor.episodes.length, 0);
+});
+
+test("duplicate and out-of-order accelerometer samples are rejected", () => {
+  const monitor = new Monitor();
+  const sample = (seq) => `ACC: ${seq}, ${seq * 10}, 0, 0, 0`;
+  monitor.feed(sample(0)); monitor.feed(sample(0)); monitor.feed(sample(2)); monitor.feed(sample(1));
+  assert.equal(monitor.sampleErrors.duplicate, 1);
+  assert.equal(monitor.sampleErrors.outOfOrder, 1);
+  assert.equal(monitor.nChest, 2);
+});
+
+test("a stopped accelerometer stream becomes unavailable instead of aging into apnea", () => {
+  const monitor = new Monitor();
+  monitor.feed("ACC: 0, 0, 0, 0, 0");
+  assert.equal(monitor.checkDataTimeout(performance.now() + SETTINGS.accelTimeoutMs + 1), true);
+  assert.equal(monitor.signalValid, false);
+  assert.equal(monitor.breathing, BREATHING.invalid);
+  assert.equal(monitor.pauseS, null);
+  assert.equal(monitor.episodes.length, 0);
+});
+
+test("32-bit sequence and device-time rollover preserve sample continuity", () => {
+  const monitor = new Monitor();
+  monitor.feed("ACC: 4294967295, 4294967290, 0, 0, 0");
+  monitor.feed("ACC: 0, 4, 0, 0, 0");
+  assert.equal(monitor.nChest, 2);
+  assert.equal(monitor.sampleErrors.missing, 0);
+  assert.equal(monitor.sampleErrors.outOfOrder, 0);
+  assert.equal(monitor.sampleErrors.irregular, 0);
+});
+
+test("axis selection waits for repeated evidence before switching", () => {
+  const selector = new AxisSelector();
+  const scores = (x, y, z) => ({ x: { quality: x }, y: { quality: y }, z: { quality: z } });
+  assert.equal(selector.choose(scores(0.8, 0.4, 0.2)), "x");
+  assert.equal(selector.choose(scores(0.5, 0.9, 0.2)), "x");
+  assert.equal(selector.choose(scores(0.5, 0.9, 0.2)), "x");
+  assert.equal(selector.choose(scores(0.5, 0.9, 0.2)), "y");
+  assert.equal(selector.choose(scores(0.8, 0.7, 0.2)), "y");
+});
+
+test("irregular timestamps restart analysis and motion artifacts do not alone confirm no-breath", () => {
+  const interrupted = run([[30, false, 150, 96]], 20, { simulator: { irregular: true } }).monitor;
+  assert.ok(interrupted.sampleErrors.irregular > 0);
+  assert.equal(interrupted.signalValid, false);
+  assert.notEqual(interrupted.breathing, BREATHING.apnea);
+
+  const artifact = run([[40, true, 150, 96]], 32, { simulator: { motionArtifact: true } }).monitor;
+  assert.notEqual(artifact.breathing, BREATHING.apnea);
 });
 
 test("the summary covers only the chosen window", () => {

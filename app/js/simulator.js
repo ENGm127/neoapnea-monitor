@@ -4,9 +4,9 @@
 // recovery, so every alarm fires. The signals are synthetic: they exercise the
 // software, they are not a model of a preterm infant.
 
-import { formatFrame, formatSpo2 } from "./protocol.js";
+import { formatAcceleration, formatPpgFrame, formatSpo2 } from "./protocol.js";
 
-export const FS_CHEST = 8;     // accelerometer samples per second, as in the firmware
+export const FS_CHEST = 100;   // accelerometer samples per second, as in the firmware
 export const FS_PPG = 100;     // PPG samples per second (200 Hz with 2-sample averaging)
 export const ONE_G = 16384;    // MPU-6050 raw counts per g at the default ±2 g range
 export const FRAME_S = 0.25;   // one frame every 0.25 s
@@ -22,7 +22,7 @@ export const DEFAULT_SCENARIO = [
 ];
 
 export const BREATHS_PER_MIN = 50;
-export const BREATH_AMPLITUDE = 1800; // raw counts; peaks reach about 1.1 g
+export const BREATH_AMPLITUDE = 360; // synthetic chest movement, raw counts at ±2g
 
 function seededRandom(seed) {
   // mulberry32
@@ -37,8 +37,16 @@ function seededRandom(seed) {
 }
 
 export class Simulator {
-  constructor({ scenario = DEFAULT_SCENARIO, seed = 1 } = {}) {
+  constructor({ scenario = DEFAULT_SCENARIO, seed = 1, axis = "z", amplitude = BREATH_AMPLITUDE, noise = 28,
+    breathsPerMin = BREATHS_PER_MIN, motionArtifact = false, missingEvery = 0, irregular = false } = {}) {
     this.scenario = scenario;
+    this.axis = axis;
+    this.amplitude = amplitude;
+    this.noise = noise;
+    this.breathsPerMin = breathsPerMin;
+    this.motionArtifact = motionArtifact;
+    this.missingEvery = missingEvery;
+    this.irregular = irregular;
     this.cycle = scenario.reduce((sum, s) => sum + s[0], 0);
     this.random = seededRandom(seed);
     this.chunk = 0;
@@ -77,26 +85,39 @@ export class Simulator {
   /** Lines for the next 0.25 s. */
   nextLines() {
     const t0 = this.chunk * FRAME_S;
-    const chest = [];
-    for (let i = 0; i < 2; i++) {
+    const lines = [...this.pending];
+    this.pending = [];
+    for (let i = 0; i < 25; i++) {
+      const sample = this.chunk * 25 + i;
       const t = t0 + i / FS_CHEST;
-      const amplitude = this.state(t).breathing ? BREATH_AMPLITUDE : 0;
-      const phase = 2 * Math.PI * (BREATHS_PER_MIN / 60) * t;
-      chest.push(Math.trunc(ONE_G + amplitude * Math.sin(phase) + this.gauss(60)));
+      const { breathing } = this.state(t);
+      const amp = breathing ? this.amplitude : 0;
+      const phase = 2 * Math.PI * (this.breathsPerMin / 60) * t;
+      const wave = amp * Math.sin(phase) + this.gauss(this.noise);
+      const axes = {
+        x: this.axis === "x" ? wave : this.gauss(this.noise),
+        y: this.axis === "y" ? wave : this.gauss(this.noise),
+        z: this.axis === "z" ? ONE_G + wave : ONE_G + this.gauss(this.noise),
+      };
+      if (this.motionArtifact && sample % 1700 >= 1680) {
+        axes[this.axis] += this.gauss(this.amplitude * 3);
+      }
+      if (!(this.missingEvery && sample > 0 && sample % this.missingEvery === 0)) {
+        const timestamp = sample * 10 + (this.irregular && sample % 97 === 0 ? 4 : 0);
+        lines.push(formatAcceleration(sample, timestamp, axes.x, axes.y, axes.z));
+      }
     }
     const ppg = [];
     for (let i = 0; i < 25; i++) {
       const { breathing, hr } = this.state(t0 + i / FS_PPG);
       this.heartPhase += (2 * Math.PI * hr) / 60 / FS_PPG;
-      if (breathing) this.breathPhase += (2 * Math.PI * BREATHS_PER_MIN) / 60 / FS_PPG;
+      if (breathing) this.breathPhase += (2 * Math.PI * this.breathsPerMin) / 60 / FS_PPG;
       const beat = this.heartPhase % (2 * Math.PI);
       const pulse = Math.exp(-((beat - 1.0) ** 2) / 0.18) + 0.4 * Math.exp(-((beat - 2.6) ** 2) / 0.3);
       ppg.push(Math.trunc(20000 + 600 * pulse + 100 * Math.sin(this.breathPhase) + this.gauss(15)));
     }
-    const lines = [...this.pending];
-    this.pending = [];
     if (this.chunk % 4 === 3) lines.push(formatSpo2(this.state(t0).spo2));
-    lines.push(formatFrame(chest, ppg));
+    lines.push(formatPpgFrame(ppg));
     this.chunk++;
     return lines;
   }

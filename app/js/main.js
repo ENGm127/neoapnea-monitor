@@ -9,7 +9,7 @@ import { BREATHING, Monitor, SETTINGS, summarize } from "./engine.js";
 import { FRAME_S, Simulator } from "./simulator.js";
 import { BAUD_RATE, openSerial, serialSupported } from "./serial.js";
 import { PATIENT_FIELDS, RecordStore, episodesCSV, toJSON } from "./store.js";
-import { TrendChart, Waveform } from "./charts.js";
+import { AxisWaveform, TrendChart, Waveform } from "./charts.js";
 import { AlarmSound } from "./sound.js";
 
 const $ = (id) => document.getElementById(id);
@@ -19,7 +19,7 @@ const store = new RecordStore();
 const sound = new AlarmSound();
 const charts = {
   // The MPU-6050 reads 16384 counts per g on the ±2 g range.
-  chest: new Waveform($("chart-chest"), { color: "breath", threshold: SETTINGS.breathThreshold, minSpan: 2500, axis: "Acceleration", unit: "g", scale: 1 / 16384 }),
+  chest: new AxisWaveform($("chart-chest")),
   ppg: new Waveform($("chart-ppg"), { color: "pulse", minSpan: 60, axis: "PPG", unit: "a.u." }),
   trend: new TrendChart($("chart-trend")),
 };
@@ -146,15 +146,15 @@ function renderLive() {
   const m = monitor;
   const hasSignal = m.elapsed > 0;
   const windowFull = m.elapsed >= SETTINGS.windowS;
-  const pauseLevel = { [BREATHING.ok]: "ok", [BREATHING.warning]: "warning", [BREATHING.apnea]: "alarm" }[m.breathing];
+  const pauseLevel = { [BREATHING.ok]: "ok", [BREATHING.warning]: "warning", [BREATHING.apnea]: "alarm", [BREATHING.invalid]: "invalid" }[m.breathing];
   const pause = m.pauseS;
 
-  charts.chest.draw({ t: m.chestT, y: m.chest, pause: { from: m.lastBreath ?? 0, seconds: pause, level: pauseLevel } });
+  charts.chest.draw({ t: m.axisT, axes: m.axes, selected: m.selectedAxis });
   charts.ppg.draw({ t: m.ppgT, y: m.ppgShown });
 
   $("elapsed").textContent = hms(m.elapsed);
   $("rr").textContent = orDash(m.breathsPerMin);
-  $("pause").textContent = hasSignal ? pause.toFixed(1) : "--";
+  $("pause").textContent = Number.isFinite(pause) ? pause.toFixed(1) : "--";
   $("vital-pause").dataset.level = hasSignal ? pauseLevel : "ok";
   $("hr").textContent = m.hr > 0 ? m.hr : "--";
   $("vital-hr").dataset.level = windowFull && m.hrAlarm ? "alarm" : "ok";
@@ -163,11 +163,18 @@ function renderLive() {
 
   if (!hasSignal) {
     for (const id of ["alarm-breathing", "alarm-hr", "alarm-spo2"]) setAlarm(id, "idle", "Waiting for signal");
+  } else if (!m.signalValid) {
+    setAlarm("alarm-breathing", "idle", "Signal quality unavailable");
+    if (!windowFull) setAlarm("alarm-hr", "idle", "Measuring");
+    else if (!m.hrAlarm) setAlarm("alarm-hr", "ok", "In range");
+    else setAlarm("alarm-hr", "alarm", `${m.hr < SETTINGS.hrLow ? "Low" : "High"} · ${m.hr} bpm`);
+    if (m.spo2 === null) setAlarm("alarm-spo2", "idle", "No reading yet");
+    else setAlarm("alarm-spo2", m.spo2Alarm ? "alarm" : "ok", m.spo2Alarm ? `Low · ${m.spo2} %` : "In range");
   } else {
     setAlarm("alarm-breathing", pauseLevel, {
       ok: "Normal",
       warning: `No breath for ${Math.floor(pause)} s`,
-      alarm: `Apnea · no breath for ${Math.floor(pause)} s`,
+      alarm: `No breath · ${Math.floor(pause)} s`,
     }[pauseLevel]);
     if (!windowFull) setAlarm("alarm-hr", "idle", "Measuring");
     else if (!m.hrAlarm) setAlarm("alarm-hr", "ok", "In range");
@@ -239,6 +246,7 @@ function renderPatientButton() {
 }
 
 function loop() {
+  monitor.checkDataTimeout(performance.now());
   if (dirty) {
     dirty = false;
     renderLive();
